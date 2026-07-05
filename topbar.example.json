@@ -1,0 +1,60 @@
+{
+  "_comment": "Example topbar layout. Copy to <nvim-config>/topbar.json, edit, and run :TopbarReload. 'bindings' is display-only — the mappings themselves still live in your Neovim config. Submenus are derived from the key sequences. Every field is optional; omitted fields fall back to built-in defaults.",
+
+  "triggers": ["<leader>", "g"],
+  "separator": " · ",
+  "branch_marker": "›",
+  "breadcrumb_separator": "▏",
+
+  "pretty": {
+    "<leader>": "SPC",
+    "<CR>": "↵",
+    "<Tab>": "⇥",
+    "<Esc>": "ESC"
+  },
+
+  "highlights": {
+    "key":   { "link": "Function" },
+    "desc":  { "link": "Comment" },
+    "title": { "link": "Title" },
+    "sep":   { "link": "NonText" },
+    "fill":  { "link": "TabLineFill" }
+  },
+
+  "bindings": [
+    ["gd", "def"],
+    ["gr", "refs"],
+    ["gi", "impl"],
+
+    ["<leader>e",  "explorer"],
+    ["<leader>q",  "quit"],
+
+    ["<leader>ff", "files"],
+    ["<leader>fg", "grep"],
+    ["<leader>fb", "buffers"],
+    ["<leader>fh", "help"],
+
+    ["<leader>rn", "rename"],
+    ["<leader>?",  "all keys"]
+  ],
+
+  "groups": [
+    ["g",         "goto"],
+    ["<leader>",  "menu"],
+    ["<leader>f", "find"],
+    ["<leader>r", "rename"]
+  ],
+
+  "_visual_comment": "Shown in the tabline while in visual / visual-line / visual-block mode instead of the normal bindings. These are native visual-mode keys (a flat cheatsheet, no submenus).",
+  "visual": {
+    "bindings": [
+      ["u", "lowercase"],
+      ["U", "uppercase"],
+      ["~", "toggle case"],
+      [">", "indent"],
+      ["<", "unindent"],
+      ["y", "yank"],
+      ["d", "delete"]
+    ]
+  }
+}

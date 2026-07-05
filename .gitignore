@@ -1,0 +1,4 @@
+# Lua / Neovim scratch
+*.luac
+tags
+.luarc.json
