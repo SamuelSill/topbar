@@ -1,4 +1,5 @@
--- topbar — an always-on, fully-configurable shortcut bar in the tabline.
+-- topbar — an always-on, fully-configurable shortcut bar pinned to the top of
+-- the editor, plus a which-key-style drill-down menu rendered into that bar.
 --
 -- At rest the bar shows your top-level keys. Press a trigger key (the leader by
 -- default) and topbar grabs the keyboard: the bar swaps to that menu and STAYS
@@ -6,12 +7,22 @@
 -- It only closes when you run a command, press <BS> to step back up, or <Esc>
 -- to cancel. Nothing closes it on a timer.
 --
--- Why an input loop? A tabline can't repaint while Neovim is mid-mapping, so a
--- passive display can't show the drill-down live. Like which-key, topbar reads
--- the keys itself (vim.fn.getcharstr) so it controls the redraw. Triggering
--- still goes through Neovim's normal mapping resolution, so typing a full
--- sequence quickly (e.g. <leader>w) runs it directly without opening the menu;
--- pausing on the leader opens the menu (after `timeoutlen`).
+-- Why an input loop? A passive display can't repaint while Neovim is mid-mapping,
+-- so it can't show the drill-down live. Like which-key, topbar reads the keys
+-- itself (vim.fn.getcharstr) so it controls the redraw. Triggering still goes
+-- through Neovim's normal mapping resolution, so typing a full sequence quickly
+-- (e.g. <leader>w) runs it directly without opening the menu; pausing on the
+-- leader opens the menu (after `timeoutlen`).
+--
+-- RENDERING: the bar is a real, reserved window (a full-width, fixed-height
+-- split at the very top). It is NOT the tabline — the tabline is a single screen
+-- line and cannot show the multi-line banded layout this plugin supports. Using
+-- a real window means content below is pushed down (never hidden). Because a
+-- window under `laststatus=2` would draw its own statusline as an extra row just
+-- below the bar, topbar forces `laststatus=3` (one global statusline at the very
+-- bottom). Content is drawn with extmark highlights, which layer: a per-line
+-- background (the band), an alternating background on every other item, and
+-- foreground-only highlights for the key/description text on top.
 --
 -- The engine lives here; *what* it shows and *how* it looks come from an
 -- external JSON file (see topbar.json / README.md). Load it with:
@@ -22,28 +33,41 @@
 
 local M = {}
 
+local api = vim.api
+
 --------------------------------------------------------------------------------
 -- Built-in defaults. The JSON file overrides these (scalars/lists replace,
--- `pretty` and `highlights` merge), so a partial JSON still works.
+-- `pretty`, `highlights` and `lines` merge/append), so a partial JSON still
+-- works.
 --------------------------------------------------------------------------------
 local DEFAULTS = {
   -- Keys that open the menu. The leader is the natural one. You *can* add e.g.
   -- 'g' or '[', but be aware mapping those shadows their native commands.
   triggers             = { '<leader>' },
-  separator            = ' · ',  -- between entries
   branch_marker        = '›',    -- appended to entries that open a submenu
   breadcrumb_separator = '▏',    -- between the breadcrumb and the entries
   pretty = {                     -- how a key token is displayed
     ['<leader>'] = 'SPC', ['<Leader>'] = 'SPC', ['<Space>'] = 'SPC',
     ['<CR>'] = '↵', ['<Tab>'] = '⇥', ['<Esc>'] = 'ESC',
   },
-  highlights = {                 -- each links to an existing highlight group
-    key = { link = 'Function' }, desc = { link = 'Comment' },
-    title = { link = 'Title' }, sep = { link = 'NonText' },
-    fill = { link = 'TabLineFill' },
+  -- Foreground / attributes for each role. Each links to (or specifies) an
+  -- existing highlight; only the FOREGROUND and attributes are used — the
+  -- background comes from the line band / alternating shade (see `lines`), so
+  -- these layer cleanly on top of any band color. `fill` is the exception: it is
+  -- the window background (used for any area not covered by a band).
+  highlights = {
+    key    = { link = 'Function' }, desc = { link = 'Comment' },
+    title  = { link = 'Title' },    sep  = { link = 'NonText' },
+    branch = { link = 'Special' },  fill = { link = 'Normal' },
   },
-  bindings = {},                 -- { {'<key>', 'desc'}, ... }  (leaf commands)
-  groups   = {},                 -- { {'<prefix>', 'label'}, ... }  (submenu labels)
+  -- Per-line background bands, 1-based. Each entry: { bg = '#..', bg_alt = '#..' }.
+  -- `bg` is the base band color (and trailing fill); `bg_alt` is the alternating
+  -- shade applied to every other item so neighbours are visually separated (like
+  -- the zellij action-hint bar). `bg_alt` defaults to `bg` (no alternation).
+  -- The number of lines the bar reserves == the number of entries here (min 1).
+  lines    = {},
+  bindings = {},                 -- { {'<key>', 'desc'[, line]}, ... }  (leaf commands)
+  groups   = {},                 -- { {'<prefix>', 'label'[, line]}, ... }  (submenu labels)
   -- Optional visual-mode layout. When in visual/select mode the bar shows these
   -- instead of the normal bindings (a flat cheatsheet — no submenu drill-down).
   visual   = { bindings = {}, groups = {} },
@@ -96,7 +120,7 @@ local function is_trigger_raw(r)
   return false
 end
 
-local function add_binding(t, seq, desc)
+local function add_binding(t, seq, desc, line)
   local toks = tokenize(seq)
 
   -- A multi-key binding whose first key is NOT a menu trigger can't be navigated
@@ -112,10 +136,11 @@ local function add_binding(t, seq, desc)
     t[''] = t[''] or { items = {}, order = {}, title = '' }
     local node = t['']
     if not node.items[rawseq] then
-      node.items[rawseq] = { key = table.concat(disp), desc = desc, branch = false }
+      node.items[rawseq] = { key = table.concat(disp), desc = desc, branch = false, line = line }
       node.order[#node.order + 1] = rawseq
     else
       node.items[rawseq].desc = desc
+      if line ~= nil then node.items[rawseq].line = line end
     end
     return
   end
@@ -130,64 +155,366 @@ local function add_binding(t, seq, desc)
       node.items[r] = { key = pretty(tok), desc = nil, branch = false }
       node.order[#node.order + 1] = r
     end
-    if idx == #toks then node.items[r].desc = desc else node.items[r].branch = true end
+    if idx == #toks then
+      node.items[r].desc = desc
+      if line ~= nil then node.items[r].line = line end
+    else
+      node.items[r].branch = true
+    end
     rawacc = rawacc .. r
     disptoks[#disptoks + 1] = pretty(tok)
   end
 end
 
-local function set_group(t, seq, label)
+-- Set the label (and optionally the display line) for a submenu prefix. This is
+-- how a collapsed root branch such as `SPC›` gets both its label and its line.
+local function set_group(t, seq, label, line)
   local rawacc, parent, lastr = '', '', ''
   for _, tok in ipairs(tokenize(seq)) do
     parent = rawacc; lastr = raw(tok); rawacc = rawacc .. lastr
   end
   if t[parent] and t[parent].items[lastr] then
     t[parent].items[lastr].desc = label
+    if line ~= nil then t[parent].items[lastr].line = line end
   end
+end
+
+-- Number of bands configured (== number of line styles, min 1). This is the
+-- ceiling; the window may reserve fewer rows (see rows()).
+local function nlines()
+  return math.max(1, #(M.config.lines or {}))
+end
+
+-- Highest at-rest line index actually used by a node's entries (line 0 = hidden,
+-- so it doesn't count). Used to trim trailing empty bands off the window height.
+local function max_used_line(node)
+  local m = 0
+  if node then
+    for _, r in ipairs(node.order) do
+      local li = node.items[r].line or 1
+      if li >= 1 and li > m then m = li end
+    end
+  end
+  return m
+end
+
+-- Rows the window actually reserves: the tallest AT-REST layout (normal + visual),
+-- clamped to the configured band count. Based on the static at-rest content only,
+-- so it never changes as menus open/close — the window doesn't jump. Trailing
+-- unused bands are dropped; short menus just leave a colorless blank row.
+local function rows()
+  return M._rows or nlines()
 end
 
 local function build()
   tree = {}
-  for _, b in ipairs(M.config.bindings) do add_binding(tree, b[1], b[2]) end
-  for _, g in ipairs(M.config.groups)   do set_group(tree, g[1], g[2]) end
+  for _, b in ipairs(M.config.bindings) do add_binding(tree, b[1], b[2], b[3]) end
+  for _, g in ipairs(M.config.groups)   do set_group(tree, g[1], g[2], g[3]) end
   vtree = {}
   local v = M.config.visual
   if v then
-    for _, b in ipairs(v.bindings or {}) do add_binding(vtree, b[1], b[2]) end
-    for _, g in ipairs(v.groups or {})   do set_group(vtree, g[1], g[2]) end
+    for _, b in ipairs(v.bindings or {}) do add_binding(vtree, b[1], b[2], b[3]) end
+    for _, g in ipairs(v.groups or {})   do set_group(vtree, g[1], g[2], g[3]) end
   end
+  local used = math.max(max_used_line(tree['']), max_used_line(vtree['']))
+  M._rows = math.max(1, math.min(nlines(), used))
 end
 
--- Tabline callback: formatted line for the current level.
-function M.render()
+--------------------------------------------------------------------------------
+-- RENDERING (into the reserved bar window's scratch buffer, via extmarks)
+--------------------------------------------------------------------------------
+local bar = { buf = nil, ns = nil }   -- shared scratch buffer + highlight namespace
+local BARVAR = 'topbar_bar'           -- window-var marking our reserved window(s)
+
+-- The display pieces for one entry: { text, fg_group_or_nil }, wrapped in one
+-- leading + trailing space so the alternating band reads as a padded chip.
+local function entry_pieces(e)
+  local p = { { ' ', nil } }
+  if e.title then
+    p[#p + 1] = { e.text, 'TopbarTitle' }
+    if e.sep and e.sep ~= '' then
+      p[#p + 1] = { ' ', nil }
+      p[#p + 1] = { e.sep, 'TopbarSep' }
+    end
+  else
+    p[#p + 1] = { e.key, 'TopbarKey' }
+    p[#p + 1] = { ' ', nil }
+    p[#p + 1] = { e.desc or '+', 'TopbarDesc' }
+    if e.branch then p[#p + 1] = { M.config.branch_marker, 'TopbarBranch' } end
+  end
+  p[#p + 1] = { ' ', nil }
+  return p
+end
+
+local function entry_width(e)
+  local w = 0
+  for _, pc in ipairs(entry_pieces(e)) do w = w + vim.fn.strdisplaywidth(pc[1]) end
+  return w
+end
+
+-- Turn a list of entries into one buffer line: the text plus byte-ranged
+-- foreground spans and the alternating-background spans (every 2nd entry).
+local function build_line(entries)
+  local parts, fgspans, altspans = {}, {}, {}
+  local col = 0
+  for idx, e in ipairs(entries) do
+    local estart = col
+    for _, pc in ipairs(entry_pieces(e)) do
+      local s = col
+      parts[#parts + 1] = pc[1]
+      col = col + #pc[1]
+      if pc[2] then fgspans[#fgspans + 1] = { s, col, pc[2] } end
+    end
+    if idx % 2 == 0 then altspans[#altspans + 1] = { estart, col } end
+  end
+  return table.concat(parts), fgspans, altspans
+end
+
+-- At rest: bucket the root entries by their assigned line (clamped to N). A line
+-- of 0 (or any value < 1) hides the entry from the at-rest bar — handy for a
+-- trigger branch you still want reachable in the menu but not shown as a chip.
+local function collect_root(node)
+  local n, buckets = rows(), {}
+  for _, r in ipairs(node.order) do
+    local it = node.items[r]
+    local li = it.line or 1
+    if li >= 1 then
+      li = math.min(n, li)
+      buckets[li] = buckets[li] or {}
+      buckets[li][#buckets[li] + 1] = { key = it.key, desc = it.desc, branch = it.branch }
+    end
+  end
+  local out = {}
+  for i = 1, n do out[i] = buckets[i] or {} end
+  return out
+end
+
+-- Menu (drill-down): the submenu's entries are dynamic, so line assignment can't
+-- apply — wrap them greedily across the N reserved lines (breadcrumb title first).
+local function collect_menu(node)
+  local entries = {
+    { title = true, text = (node.title ~= '' and node.title or '?'),
+      sep = M.config.breadcrumb_separator },
+  }
+  for _, r in ipairs(node.order) do
+    local it = node.items[r]
+    entries[#entries + 1] = { key = it.key, desc = it.desc or '+', branch = it.branch }
+  end
+
+  local n, width = rows(), vim.o.columns
+  local lines, cur, curw = {}, {}, 0
+  for _, e in ipairs(entries) do
+    local w = entry_width(e)
+    if #cur > 0 and curw + w > width then
+      lines[#lines + 1] = cur
+      if #lines >= n then break end
+      cur, curw = {}, 0
+    end
+    cur[#cur + 1] = e; curw = curw + w
+  end
+  if #cur > 0 and #lines < n then lines[#lines + 1] = cur end
+  for i = 1, n do lines[i] = lines[i] or {} end
+  return lines
+end
+
+-- Decide what to show (visual layout at rest, otherwise root or the open menu)
+-- and return a list of up to N lines, each a list of entries.
+local function render_lines()
   local t = tree
-  -- At the base level (no submenu open), show the visual-mode layout while in
-  -- visual / visual-line / visual-block. The menu itself is normal-mode only.
   if state.prefix == '' and vtree[''] then
     local m = vim.fn.mode()
     if m == 'v' or m == 'V' or m == '\22' then t = vtree end
   end
   local node = t[state.prefix] or t['']
-  if not node then return '' end
-  local cfg, segs = M.config, {}
-  if state.prefix ~= '' then
-    segs[#segs + 1] = '%#TopbarTitle# ' .. (node.title ~= '' and node.title or '?') ..
-      ' %#TopbarSep#' .. cfg.breadcrumb_separator
+  if not node then
+    local out = {}
+    for i = 1, rows() do out[i] = {} end
+    return out
   end
-  for _, r in ipairs(node.order) do
-    local it = node.items[r]
-    segs[#segs + 1] = '%#TopbarKey# ' .. it.key .. ' %#TopbarDesc#' ..
-      (it.desc or '+') .. (it.branch and cfg.branch_marker or '')
-  end
-  return table.concat(segs, '%#TopbarSep#' .. cfg.separator) .. '%#TopbarFill#'
+  if state.prefix == '' then return collect_root(node) end
+  return collect_menu(node)
 end
 
+-- Write the computed lines into the scratch buffer and paint the extmarks. All
+-- three are CHAR-range highlights (not line_hl_group) so their priority order is
+-- well-defined — line_hl_group wins the background over char hl_group regardless
+-- of priority, which would hide the alternating shade. Each line is padded to
+-- the full window width so the band bg covers the whole row. Priority order:
+--   TopbarLine{i}      band background, full width      (100)
+--   TopbarLine{i}Alt   alternating background, 2nd item (200, overrides the band)
+--   TopbarKey/Desc/..  foreground-only text             (300, band shows through)
+local function paint()
+  if not (bar.buf and api.nvim_buf_is_valid(bar.buf)) then return end
+  local n = rows()
+  local width = vim.o.columns
+  local lines_entries = render_lines()
+
+  local texts, meta = {}, {}
+  for i = 1, n do
+    local entries = lines_entries[i] or {}
+    local blank = #entries == 0
+    local text, fgspans, altspans = build_line(entries)
+    -- Only pad a line that has content, so its band bg fills the whole row. A
+    -- blank line stays empty and gets no band — it renders as the window
+    -- background (the editor's Normal), i.e. colorless.
+    if not blank then
+      local pad = width - vim.fn.strdisplaywidth(text)
+      if pad > 0 then text = text .. string.rep(' ', pad) end
+    end
+    texts[i] = text
+    meta[i] = { fgspans = fgspans, altspans = altspans, bandend = #text, blank = blank }
+  end
+
+  vim.bo[bar.buf].modifiable = true
+  api.nvim_buf_set_lines(bar.buf, 0, -1, false, texts)
+  vim.bo[bar.buf].modifiable = false
+
+  api.nvim_buf_clear_namespace(bar.buf, bar.ns, 0, -1)
+  for i = 1, n do
+    local row = i - 1
+    local band, alt = 'TopbarLine' .. i, 'TopbarLine' .. i .. 'Alt'
+    if M._linehl[i] and not meta[i].blank then
+      api.nvim_buf_set_extmark(bar.buf, bar.ns, row, 0,
+        { end_col = meta[i].bandend, hl_group = band, hl_mode = 'combine', priority = 100 })
+      for _, a in ipairs(meta[i].altspans) do
+        api.nvim_buf_set_extmark(bar.buf, bar.ns, row, a[1],
+          { end_col = a[2], hl_group = alt, hl_mode = 'combine', priority = 200 })
+      end
+    end
+    for _, s in ipairs(meta[i].fgspans) do
+      api.nvim_buf_set_extmark(bar.buf, bar.ns, row, s[1],
+        { end_col = s[2], hl_group = s[3], hl_mode = 'combine', priority = 300 })
+    end
+  end
+end
+
+--------------------------------------------------------------------------------
+-- The reserved top window
+--------------------------------------------------------------------------------
+local busy = false      -- reentrancy guard: our own window ops fire autocmds
+local quitting = false   -- true while a quit is tearing the bar down (see QuitPre)
+
+local function make_buf()
+  if bar.buf and api.nvim_buf_is_valid(bar.buf) then return bar.buf end
+  local b = api.nvim_create_buf(false, true)
+  vim.bo[b].buftype = 'nofile'
+  vim.bo[b].bufhidden = 'hide'
+  vim.bo[b].swapfile = false
+  vim.bo[b].buflisted = false
+  vim.bo[b].modifiable = false
+  pcall(api.nvim_buf_set_name, b, 'topbar://bar')
+  bar.buf = b
+  return b
+end
+
+local function is_bar_win(w)
+  local ok, v = pcall(api.nvim_win_get_var, w, BARVAR)
+  return ok and v == true
+end
+
+local function find_bar_win()
+  for _, w in ipairs(api.nvim_tabpage_list_wins(0)) do
+    if is_bar_win(w) then return w end
+  end
+end
+
+-- Windows in the current tab that are neither our bar nor floating.
+local function normal_wins()
+  local out = {}
+  for _, w in ipairs(api.nvim_tabpage_list_wins(0)) do
+    local cfg = api.nvim_win_get_config(w)
+    if not is_bar_win(w) and (cfg.relative == nil or cfg.relative == '') then
+      out[#out + 1] = w
+    end
+  end
+  return out
+end
+
+-- Create the reserved bar window in the current tabpage if it doesn't have one.
+-- Restores focus so the user never lands in the bar.
+local function ensure_bar()
+  if busy then return end
+  if find_bar_win() then paint(); return end
+  -- Need at least one normal window to split off of; skip during odd states.
+  if #normal_wins() == 0 then return end
+  busy = true
+  local ok = pcall(function()
+    local cur = api.nvim_get_current_win()
+    local buf = make_buf()
+    vim.cmd('noautocmd keepalt topleft ' .. rows() .. 'split')
+    local w = api.nvim_get_current_win()
+    api.nvim_win_set_buf(w, buf)
+    api.nvim_win_set_var(w, BARVAR, true)
+    api.nvim_win_set_height(w, rows())
+    local wo = vim.wo[w]
+    wo.winfixheight = true
+    if vim.fn.exists('&winfixbuf') == 1 then wo.winfixbuf = true end  -- Neovim 0.10+
+    wo.number = false
+    wo.relativenumber = false
+    wo.signcolumn = 'no'
+    wo.foldcolumn = '0'
+    wo.cursorline = false
+    wo.cursorcolumn = false
+    wo.list = false
+    wo.wrap = false
+    wo.spell = false
+    wo.winhighlight = 'Normal:TopbarFill,NormalNC:TopbarFill,EndOfBuffer:TopbarFill'
+    if api.nvim_win_is_valid(cur) then api.nvim_set_current_win(cur) end
+  end)
+  busy = false
+  if ok then paint() end
+end
+
+-- If the cursor lands inside the bar, bounce it back to a normal window.
+local function focus_guard()
+  if busy then return end
+  local w = api.nvim_get_current_win()
+  if not is_bar_win(w) then return end
+  for _, o in ipairs(normal_wins()) do
+    busy = true
+    pcall(api.nvim_set_current_win, o)
+    busy = false
+    return
+  end
+end
+
+-- Close bar windows: in `tp` (a tabpage handle) if given, else in every tabpage.
+local function close_all_bars(tp)
+  busy = true
+  local tabs = tp and { tp } or api.nvim_list_tabpages()
+  for _, t in ipairs(tabs) do
+    if api.nvim_tabpage_is_valid(t) then
+      for _, w in ipairs(api.nvim_tabpage_list_wins(t)) do
+        if is_bar_win(w) then pcall(api.nvim_win_close, w, true) end
+      end
+    end
+  end
+  busy = false
+end
+
+-- Count real, editable windows (not our bar, not floating) in the current
+-- tabpage. Used to decide whether the bar is all that's left.
+local function content_win_count()
+  local n = 0
+  for _, w in ipairs(api.nvim_tabpage_list_wins(0)) do
+    if not is_bar_win(w) then
+      local cfg = api.nvim_win_get_config(w)
+      if cfg.relative == nil or cfg.relative == '' then n = n + 1 end
+    end
+  end
+  return n
+end
+
+-- Synchronous repaint from inside our getcharstr loop (not a pending-mapping
+-- wait), so the drill-down actually shows.
 local function redraw()
-  -- Repaint the tabline in place. We call this from inside our own getcharstr
-  -- loop (not a pending-mapping wait), so a synchronous redraw actually paints.
-  pcall(vim.api.nvim__redraw, { tabline = true, flush = true })
+  paint()
+  pcall(api.nvim__redraw, { flush = true })
 end
 
+--------------------------------------------------------------------------------
+-- Menu input loop
+--------------------------------------------------------------------------------
 -- Run whatever the user has mapped to `seq` (the raw lhs, e.g. ' w'). We invoke
 -- the mapping directly rather than feeding the keys, so the trigger mapping
 -- (e.g. on the leader) can't re-fire and recurse.
@@ -197,12 +524,12 @@ local function execute(seq)
     if info.callback then
       info.callback()
     elseif info.rhs and info.rhs ~= '' then
-      local keys = vim.api.nvim_replace_termcodes(info.rhs, true, true, true)
-      vim.api.nvim_feedkeys(keys, info.noremap == 1 and 'n' or 'm', false)
+      local keys = api.nvim_replace_termcodes(info.rhs, true, true, true)
+      api.nvim_feedkeys(keys, info.noremap == 1 and 'n' or 'm', false)
     end
   else
     -- Nothing mapped to the full sequence: type it as-is (no remap).
-    vim.api.nvim_feedkeys(seq, 'n', false)
+    api.nvim_feedkeys(seq, 'n', false)
   end
 end
 
@@ -212,6 +539,7 @@ function M.open(start)
   local ESC, BS = vim.keycode('<Esc>'), vim.keycode('<BS>')
   start = start or raw('<leader>')
   if not tree[start] then return end
+  ensure_bar()
   local stack = { start }
   state.prefix = start
   local result, passthrough
@@ -242,13 +570,53 @@ function M.open(start)
   if result then
     execute(result)
   elseif passthrough then
-    vim.api.nvim_feedkeys(passthrough, 'n', false)
+    api.nvim_feedkeys(passthrough, 'n', false)
   end
 end
 
 -- :TopbarMenu [keys]  — open a menu; optional arg is a sequence like '<leader>'.
 function M.menu(seq)
   M.open(seq and seq ~= '' and raw(seq) or nil)
+end
+
+--------------------------------------------------------------------------------
+-- Highlight groups
+--------------------------------------------------------------------------------
+-- Foreground-only role group: copy the fg + attributes from the configured spec
+-- (resolving a `link` to its real attributes) but drop the background, so the
+-- band / alternating shade painted underneath shows through.
+local function set_fg_group(role, spec)
+  local group = 'Topbar' .. role:sub(1, 1):upper() .. role:sub(2)
+  local attrs = { default = true }
+  local src = spec
+  if spec.link then
+    local ok, r = pcall(api.nvim_get_hl, 0, { name = spec.link, link = false })
+    src = ok and r or {}
+  end
+  for _, a in ipairs({ 'fg', 'bold', 'italic', 'underline', 'undercurl', 'reverse', 'standout', 'strikethrough' }) do
+    if src[a] ~= nil then attrs[a] = src[a] end
+  end
+  api.nvim_set_hl(0, group, attrs)
+end
+
+local function apply_highlights()
+  for role, spec in pairs(M.config.highlights) do
+    if role == 'fill' then
+      api.nvim_set_hl(0, 'TopbarFill', vim.tbl_extend('force', { default = true }, spec))
+    else
+      set_fg_group(role, spec)
+    end
+  end
+  -- Per-line band backgrounds. `M._linehl[i]` records which lines actually have a
+  -- band color so paint() knows whether to emit the background extmark.
+  M._linehl = {}
+  for i, ln in ipairs(M.config.lines or {}) do
+    if ln.bg then
+      api.nvim_set_hl(0, 'TopbarLine' .. i, { bg = ln.bg })
+      api.nvim_set_hl(0, 'TopbarLine' .. i .. 'Alt', { bg = ln.bg_alt or ln.bg })
+      M._linehl[i] = true
+    end
+  end
 end
 
 --------------------------------------------------------------------------------
@@ -280,8 +648,8 @@ end
 --------------------------------------------------------------------------------
 -- opts.config  : path to a single JSON layout file
 -- opts.configs : list of JSON layout files, merged in order. Scalars
---   (triggers/separators) from later files win; `bindings` and `groups` are
---   appended across all files; `pretty` and `highlights` are extended. This
+--   (triggers/separators) from later files win; `bindings`, `groups` and `lines`
+--   are appended across all files; `pretty` and `highlights` are extended. This
 --   lets a general layout and a machine-specific layout live in separate files
 --   yet drive one unified topbar. Defaults to <nvim config>/topbar.json.
 function M.setup(opts)
@@ -293,10 +661,10 @@ function M.setup(opts)
   for _, path in ipairs(M._config_paths) do
     local user = load_json(path)
     if user then
-      for _, k in ipairs({ 'triggers', 'separator', 'branch_marker', 'breadcrumb_separator' }) do
+      for _, k in ipairs({ 'triggers', 'branch_marker', 'breadcrumb_separator' }) do
         if user[k] ~= nil then M.config[k] = user[k] end
       end
-      for _, k in ipairs({ 'bindings', 'groups' }) do
+      for _, k in ipairs({ 'bindings', 'groups', 'lines' }) do
         if user[k] ~= nil then
           for _, item in ipairs(user[k]) do table.insert(M.config[k], item) end
         end
@@ -317,23 +685,58 @@ function M.setup(opts)
   end
 
   build()
+  bar.ns = bar.ns or api.nvim_create_namespace('topbar')
+  apply_highlights()
 
-  for name, spec in pairs(M.config.highlights) do
-    local group = 'Topbar' .. name:sub(1, 1):upper() .. name:sub(2)
-    vim.api.nvim_set_hl(0, group, vim.tbl_extend('force', { default = true }, spec))
-  end
+  -- A reserved top window under laststatus=2 would render its own statusline as
+  -- an extra row right below the bar. laststatus=3 (one global statusline at the
+  -- very bottom) avoids that. We don't use the tabline anymore, so hide it.
+  vim.o.laststatus = 3
+  vim.o.showtabline = 0
 
-  vim.o.showtabline = 2
-  vim.o.tabline = "%!v:lua.require'topbar'.render()"
+  -- Rebuild the bar window(s) fresh (also handles :TopbarReload resizing it when
+  -- the number of lines changed).
+  close_all_bars()
 
-  -- The tabline (unlike the statusline) does not repaint on mode changes, so
-  -- force it — otherwise the visual-mode layout wouldn't show/hide when you
-  -- enter or leave visual. Idempotent across :TopbarReload via the augroup.
-  local mode_grp = vim.api.nvim_create_augroup('TopbarModeRedraw', { clear = true })
-  vim.api.nvim_create_autocmd('ModeChanged', {
-    group = mode_grp,
-    callback = function() vim.cmd('redrawtabline') end,
+  local grp = api.nvim_create_augroup('TopbarBar', { clear = true })
+  -- Keep a bar in every tabpage; bounce the cursor out if it lands in one.
+  api.nvim_create_autocmd({ 'VimEnter', 'TabEnter', 'TabNew', 'WinEnter', 'BufWinEnter', 'WinClosed' }, {
+    group = grp,
+    callback = function()
+      vim.schedule(function()
+        if quitting then return end   -- don't rebuild the bar while quitting
+        focus_guard()
+        ensure_bar()
+      end)
+    end,
   })
+  -- The bar is a real window, so closing your last file would otherwise leave
+  -- Neovim sitting in the bar (a second :q needed). When a quit is about to
+  -- close the last content window, drop the bar first and let the user's own
+  -- quit command finish the job — so :q / :q! / :wq / ZZ all behave normally and
+  -- the editor exits in one go. QuitPre fires even on an aborted quit (e.g. :q on
+  -- a modified buffer), so we schedule a check and put the bar back if the
+  -- content window is still there afterwards.
+  api.nvim_create_autocmd('QuitPre', {
+    group = grp,
+    callback = function()
+      if quitting or content_win_count() > 1 then return end
+      quitting = true
+      close_all_bars(api.nvim_get_current_tabpage())
+      vim.schedule(function()
+        quitting = false
+        if content_win_count() >= 1 then ensure_bar() end
+      end)
+    end,
+  })
+  -- The bar isn't a statusline/tabline, so it doesn't repaint on mode changes or
+  -- resize — force it (visual-mode layout swap; width-dependent menu wrapping).
+  api.nvim_create_autocmd({ 'ModeChanged', 'VimResized' }, {
+    group = grp,
+    callback = function() paint() end,
+  })
+
+  vim.schedule(ensure_bar)
 
   -- Trigger mappings. Pressing a trigger opens the menu loop. These coexist
   -- with your real <leader>… mappings — type a sequence fast and Neovim runs it
@@ -344,14 +747,13 @@ function M.setup(opts)
   end
 
   -- :TopbarReload — re-read the JSON(s) without restarting Neovim.
-  vim.api.nvim_create_user_command('TopbarReload', function()
+  api.nvim_create_user_command('TopbarReload', function()
     M.setup({ configs = M._config_paths })
-    vim.cmd('redrawtabline')
     vim.notify('topbar: reloaded ' .. table.concat(M._config_paths, ', '))
   end, { desc = 'Reload the topbar JSON layout' })
 
   -- :TopbarMenu [keys] — open the menu (default: the leader).
-  vim.api.nvim_create_user_command('TopbarMenu', function(a) M.menu(a.args) end,
+  api.nvim_create_user_command('TopbarMenu', function(a) M.menu(a.args) end,
     { nargs = '?', desc = 'Open the topbar menu' })
 end
 

@@ -2,7 +2,6 @@
   "_comment": "Example topbar layout. Copy to <nvim-config>/topbar.json, edit, and run :TopbarReload. 'bindings' is display-only — the mappings themselves still live in your Neovim config. Submenus are derived from the key sequences. Every field is optional; omitted fields fall back to built-in defaults.",
 
   "triggers": ["<leader>", "g"],
-  "separator": " · ",
   "branch_marker": "›",
   "breadcrumb_separator": "▏",
 
@@ -13,21 +12,27 @@
     "<Esc>": "ESC"
   },
 
+  "lines": [
+    { "bg": "#2b3a55", "bg_alt": "#3a4d73" },
+    { "bg": "#3b2f52", "bg_alt": "#4f3f6e" }
+  ],
+
   "highlights": {
-    "key":   { "link": "Function" },
-    "desc":  { "link": "Comment" },
-    "title": { "link": "Title" },
-    "sep":   { "link": "NonText" },
-    "fill":  { "link": "TabLineFill" }
+    "key":    { "fg": "#a6e3a1", "bold": true },
+    "desc":   { "fg": "#cdd6f4" },
+    "title":  { "fg": "#f5c2e7", "bold": true },
+    "branch": { "fg": "#89b4fa", "bold": true },
+    "sep":    { "fg": "#585b70" },
+    "fill":   { "bg": "#181825" }
   },
 
   "bindings": [
-    ["gd", "def"],
-    ["gr", "refs"],
-    ["gi", "impl"],
+    ["gd", "def", 1],
+    ["gr", "refs", 1],
+    ["gi", "impl", 1],
 
-    ["<leader>e",  "explorer"],
-    ["<leader>q",  "quit"],
+    ["<leader>e",  "explorer", 2],
+    ["<leader>q",  "quit", 2],
 
     ["<leader>ff", "files"],
     ["<leader>fg", "grep"],
@@ -39,8 +44,8 @@
   ],
 
   "groups": [
-    ["g",         "goto"],
-    ["<leader>",  "menu"],
+    ["g",         "goto", 1],
+    ["<leader>",  "menu", 2],
     ["<leader>f", "find"],
     ["<leader>r", "rename"]
   ],
@@ -48,13 +53,13 @@
   "_visual_comment": "Shown in the tabline while in visual / visual-line / visual-block mode instead of the normal bindings. These are native visual-mode keys (a flat cheatsheet, no submenus).",
   "visual": {
     "bindings": [
-      ["u", "lowercase"],
-      ["U", "uppercase"],
-      ["~", "toggle case"],
-      [">", "indent"],
-      ["<", "unindent"],
-      ["y", "yank"],
-      ["d", "delete"]
+      ["u", "lowercase", 1],
+      ["U", "uppercase", 1],
+      ["~", "toggle case", 1],
+      [">", "indent", 2],
+      ["<", "unindent", 2],
+      ["y", "yank", 2],
+      ["d", "delete", 2]
     ]
   }
 }
