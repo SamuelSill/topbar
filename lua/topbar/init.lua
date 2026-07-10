@@ -71,6 +71,9 @@ local DEFAULTS = {
   -- Optional visual-mode layout. When in visual/select mode the bar shows these
   -- instead of the normal bindings (a flat cheatsheet — no submenu drill-down).
   visual   = { bindings = {}, groups = {} },
+  -- Optional insert-mode layout, shown while in insert/replace mode (e.g. the
+  -- keys for your completion menu / AI ghost text). Same flat-cheatsheet shape.
+  insert   = { bindings = {}, groups = {} },
 }
 
 --------------------------------------------------------------------------------
@@ -79,6 +82,7 @@ local DEFAULTS = {
 local state = { prefix = '', gen = 0 }
 local tree = {}    -- normal-mode: raw-prefix -> { items = { [rawkey] = {...} }, order = {}, title }
 local vtree = {}   -- visual-mode: same shape, rendered as a flat cheatsheet
+local itree = {}   -- insert-mode: same shape, rendered as a flat cheatsheet
 
 local function tokenize(seq)
   local tokens, i = {}, 1
@@ -216,7 +220,13 @@ local function build()
     for _, b in ipairs(v.bindings or {}) do add_binding(vtree, b[1], b[2], b[3]) end
     for _, g in ipairs(v.groups or {})   do set_group(vtree, g[1], g[2], g[3]) end
   end
-  local used = math.max(max_used_line(tree['']), max_used_line(vtree['']))
+  itree = {}
+  local ins = M.config.insert
+  if ins then
+    for _, b in ipairs(ins.bindings or {}) do add_binding(itree, b[1], b[2], b[3]) end
+    for _, g in ipairs(ins.groups or {})   do set_group(itree, g[1], g[2], g[3]) end
+  end
+  local used = math.max(max_used_line(tree['']), max_used_line(vtree['']), max_used_line(itree['']))
   M._rows = math.max(1, math.min(nlines(), used))
 end
 
@@ -321,9 +331,15 @@ end
 -- and return a list of up to N lines, each a list of entries.
 local function render_lines()
   local t = tree
-  if state.prefix == '' and vtree[''] then
+  -- The menu (state.prefix ~= '') is normal-mode only. At the base level, swap in
+  -- the visual or insert cheatsheet to match the current mode.
+  if state.prefix == '' then
     local m = vim.fn.mode()
-    if m == 'v' or m == 'V' or m == '\22' then t = vtree end
+    if (m == 'v' or m == 'V' or m == '\22') and vtree[''] then
+      t = vtree
+    elseif (m:sub(1, 1) == 'i' or m:sub(1, 1) == 'R') and itree[''] then
+      t = itree
+    end
   end
   local node = t[state.prefix] or t['']
   if not node then
@@ -669,13 +685,15 @@ function M.setup(opts)
           for _, item in ipairs(user[k]) do table.insert(M.config[k], item) end
         end
       end
-      -- Visual-mode layout: append its bindings/groups across files too.
-      if user.visual then
-        M.config.visual = M.config.visual or { bindings = {}, groups = {} }
-        for _, k in ipairs({ 'bindings', 'groups' }) do
-          if user.visual[k] ~= nil then
-            M.config.visual[k] = M.config.visual[k] or {}
-            for _, item in ipairs(user.visual[k]) do table.insert(M.config.visual[k], item) end
+      -- Visual/insert-mode layouts: append their bindings/groups across files too.
+      for _, mode in ipairs({ 'visual', 'insert' }) do
+        if user[mode] then
+          M.config[mode] = M.config[mode] or { bindings = {}, groups = {} }
+          for _, k in ipairs({ 'bindings', 'groups' }) do
+            if user[mode][k] ~= nil then
+              M.config[mode][k] = M.config[mode][k] or {}
+              for _, item in ipairs(user[mode][k]) do table.insert(M.config[mode][k], item) end
+            end
           end
         end
       end

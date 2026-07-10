@@ -102,7 +102,7 @@ One external JSON file; edit and `:TopbarReload`. Split it across files with
 | `pretty` | How a key token displays (`"<leader>": "SPC"`); unlisted tokens fall back (`<C-p>` → `^P`). |
 | `triggers` | Keys that open the menu. Adding `"g"`/`"["` shadows their native commands. |
 | `branch_marker` / `breadcrumb_separator` | Marker after submenu entries / separator after the breadcrumb. |
-| `visual` | `{ bindings, groups }` shown in visual mode — a flat cheatsheet, no drill-down; bands by `line` too. |
+| `visual` / `insert` | `{ bindings, groups }` shown while in visual / insert (or replace) mode instead of the normal cheatsheet — flat, no drill-down; bands by `line` too. |
 
 ## Commands
 
