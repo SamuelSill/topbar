@@ -558,7 +558,7 @@ function M.open(start)
   ensure_bar()
   local stack = { start }
   state.prefix = start
-  local result, passthrough
+  local result
   while true do
     redraw()
     local ok, ch = pcall(vim.fn.getcharstr)
@@ -570,24 +570,18 @@ function M.open(start)
     elseif tree[state.prefix .. ch] then
       stack[#stack + 1] = ch                 -- drill into a submenu
       state.prefix = table.concat(stack)
-    elseif tree[state.prefix].items[ch] then
-      result = state.prefix .. ch            -- a leaf: remember and run after close
-      break
     else
-      -- Not part of this menu: replay the whole typed sequence as native keys so
-      -- e.g. opening the `g` menu and pressing `g` still does `gg`. noremap, so
-      -- the trigger that opened us can't re-fire.
-      passthrough = state.prefix .. ch
+      -- Any other key closes the bar and runs the full sequence, whether or not
+      -- it's shown as a hint. execute() dispatches whatever is wired to it (e.g.
+      -- an unshown `gr`) and only falls back to native keys when nothing is
+      -- mapped — so the bar is a passive hint, never a gate on behavior.
+      result = state.prefix .. ch
       break
     end
   end
   state.prefix = ''
   redraw()
-  if result then
-    execute(result)
-  elseif passthrough then
-    api.nvim_feedkeys(passthrough, 'n', false)
-  end
+  if result then execute(result) end
 end
 
 -- :TopbarMenu [keys]  — open a menu; optional arg is a sequence like '<leader>'.
