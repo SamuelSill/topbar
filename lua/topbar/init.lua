@@ -450,9 +450,15 @@ end
 -- Restores focus so the user never lands in the bar.
 local function ensure_bar()
   if busy then return end
-  if find_bar_win() then paint(); return end
   -- Need at least one normal window to split off of; skip during odd states.
   if #normal_wins() == 0 then return end
+  local existing = find_bar_win()
+  if existing then
+    if api.nvim_win_get_height(existing) <= rows() then paint(); return end
+    busy = true
+    pcall(api.nvim_win_close, existing, true)
+    busy = false
+  end
   busy = true
   local ok = pcall(function()
     local cur = api.nvim_get_current_win()
